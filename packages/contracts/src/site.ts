@@ -6,6 +6,8 @@ import { isoWeekRange, monthDay } from "./time.ts";
 export interface SourceRef {
   /** The name readers see (publication/rules.ts publicSourceName), as is every source name here. */
   name: string;
+  /** Collection channel when the name identifies the article's publishing platform or account. */
+  collectedVia?: string;
 }
 
 export interface MediaView {

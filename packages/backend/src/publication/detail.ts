@@ -197,7 +197,7 @@ export async function loadItemDetail(id: string, language: "zh" | "original" = "
 export async function v1ItemDetail(id: string, language: "zh" | "original" = "zh"): Promise<V1ItemDetailResponse | null> {
   const result = await loadItemDetail(id, language);
   if (result.kind === "not_found") return null;
-  const { item } = result;
+  const { item, row } = result;
   const url = itemUrl(item.id);
   return {
     schemaVersion: 1,
@@ -206,7 +206,7 @@ export async function v1ItemDetail(id: string, language: "zh" | "original" = "zh
       title: item.title,
       originalTitle: item.originalTitle,
       summary: item.summary,
-      source: item.source,
+      source: { name: publicSourceName(row.source_name) },
       links: { aihot: url, original: item.links.original },
       publishedAt: item.publishedAt,
       discoveredAt: item.discoveredAt,

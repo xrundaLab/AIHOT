@@ -11,6 +11,11 @@ import { sourceOwnsPost } from "../sources/account.ts";
 import { displayTags, publicSourceName } from "./rules.ts";
 import { foldableSelectionCondition, seatedCondition } from "./scope.ts";
 
+const wechatShare = sql`s.id = 'wechat-manual' AND s.tags @> ARRAY['wechat-share']::text[]
+  AND a.url ~ '^https://mp[.]weixin[.]qq[.]com/s([/?#]|$)'`;
+// Manual WeChat ingest links both historical and new articles to their saved article-detail response.
+const wechatReceiptId = sql`coalesce(a.raw #>> '{wxrank,receiptId}', a.raw #>> '{dajiala,receiptId}')`;
+
 export interface ItemRow {
   id: string;
   title: string;
@@ -34,6 +39,8 @@ export interface ItemRow {
   indexable: boolean;
   fact_id: number | null;
   source_name: string;
+  wechat_share: boolean;
+  wechat_account_name: unknown;
   /** Participation mode of the source now (editorial, hot_signal, isolated). */
   source_mode: string;
   x_post: Record<string, any> | null;
@@ -54,6 +61,9 @@ export const ITEM_COLUMNS = sql`
   p.selected, p.seat, p.channel, p.url, p.published_at, p.discovered_at, p.timeline_at, p.visibility,
   p.body_mode, p.indexable, p.fact_id, s.name AS source_name, s.participation_mode AS source_mode,
   a.x_post, a.author, a.language, a.publication_time,
+  (${wechatShare}) AS wechat_share,
+  CASE wr.service WHEN 'wxrank' THEN wr.response #> '{data,name}'
+    WHEN 'dajiala' THEN wr.response -> 'nick_name' END AS wechat_account_name,
   CASE WHEN s.kind = 'x_search' AND ${sourceOwnsPost(sql`s.config`, sql`a.x_post->>'handle'`)} THEN s.icon_url END AS author_avatar_url,
   st.public_id::text AS story_public_id, st.title AS story_title,
   CASE WHEN p.channel = 'x' THEN tr.body_text END AS zh_text, qt.text_zh AS quoted_zh`;
@@ -71,6 +81,10 @@ export const ITEM_FROM = sql`
   FROM publications p
   JOIN sources s ON s.id = p.source_id
   JOIN articles a ON a.id = p.article_id
+  LEFT JOIN receipts wr ON wr.id = CASE WHEN ${wechatShare} AND pg_input_is_valid(${wechatReceiptId}, 'bigint')
+    THEN (${wechatReceiptId})::bigint END
+    AND wr.service IN ('wxrank', 'dajiala') AND wr.purpose = 'mp_article'
+    AND wr.subject = s.id AND wr.status IN ('received', 'completed') AND wr.request->>'url' = a.url
   LEFT JOIN stories st ON st.id = p.story_id AND st.merged_into IS NULL
   LEFT JOIN translations tr ON tr.article_id = p.article_id AND tr.lang = 'zh' AND tr.revision >= a.revision
   LEFT JOIN quote_translations qt ON p.channel = 'x' AND qt.tweet_id = substring(a.x_post->'quoted'->>'url' from '/status/([0-9]+)')`;
@@ -153,13 +167,16 @@ export function showsPost(row: { channel: string; body_mode: string }): boolean 
 
 /** The shared public article; its X post is added as each answer shows it. */
 export function toItemSummary(row: ItemRow): ItemSummary {
+  const accountName = typeof row.wechat_account_name === "string" ? row.wechat_account_name.trim() : "";
   return {
     id: row.id,
     title: row.title,
     originalTitle: row.original_title,
     summary: row.summary,
     reason: row.selected ? row.reason : null,
-    source: { name: publicSourceName(row.source_name) },
+    source: row.wechat_share
+      ? { name: accountName ? `微信公众号 · ${accountName}` : "微信公众号", collectedVia: "我 AI 我家" }
+      : { name: publicSourceName(row.source_name) },
     links: { original: row.url },
     publishedAt: row.published_at?.toISOString() ?? null,
     discoveredAt: row.discovered_at.toISOString(),

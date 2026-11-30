@@ -7,6 +7,9 @@ import { config } from "@aihot/backend/config";
 import { closeDb, sql } from "@aihot/backend/db";
 import { IngestError, ingestItems } from "@aihot/backend/ingest/items";
 import { extractArticleBody } from "@aihot/backend/content/extract";
+import { upsertMaterial } from "@aihot/backend/content/materials";
+import { loadItemDetail } from "@aihot/backend/publication/detail";
+import { loadPool } from "@aihot/backend/publication/pool";
 import { publishArticle } from "@aihot/backend/publication/publish";
 import { stopBoss } from "@aihot/backend/jobs/queue";
 import { Reply, stub, tag } from "./setup.ts";
@@ -26,6 +29,7 @@ const dajiala = await stub((_hit, req) => {
     title: "Provider title is not used",
     content: `<p>公众号正文 ${WECHAT_TAG}</p><script>unsafe()</script>`,
     author: "公众号作者",
+    ...(requested.endsWith("-recent") ? { nick_name: "示例公众号" } : {}),
     desc: "公众号摘要",
     ...(missing ? {} : { pubtime: invalid ? "not a publication date" : new Date(Date.now() - (old ? 72 : 1) * 3_600_000).toISOString() }),
   };
@@ -37,9 +41,10 @@ config.allowPrivateNetworkFetch = true;
 
 before(async () => {
   await sql`UPDATE budgets SET per_minute = 1000, per_hour = 10000, per_day = 100000 WHERE service = 'dajiala'`;
-  await sql`INSERT INTO sources (id, name, kind, config, tier, participation_mode, enabled)
-            VALUES ('wechat-manual', 'Manual WeChat', 'external', '{}'::jsonb, 'T2', 'editorial', true)
-            ON CONFLICT (id) DO UPDATE SET kind='external', config='{}'::jsonb, participation_mode='editorial', enabled=true`;
+  await sql`INSERT INTO sources (id, name, kind, config, tier, participation_mode, enabled, tags)
+            VALUES ('wechat-manual', '我 AI 我家 · 公众号', 'external', '{}'::jsonb, 'T2', 'editorial', true, ARRAY['wechat-share'])
+            ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name, kind='external', config='{}'::jsonb,
+              participation_mode='editorial', enabled=true, tags=EXCLUDED.tags`;
 });
 
 after(async () => {
@@ -359,6 +364,25 @@ test("manual WeChat ingest enriches only new article links and uses the provider
   const [afterRetry] = await sql<{ revision: number; published_at: Date | null }[]>`SELECT revision,published_at FROM articles WHERE url=${shortUrl}`;
   assert.equal(afterRetry!.revision, 1);
   assert.equal(afterRetry!.published_at!.toISOString(), recent.published_at!.toISOString());
+
+  const published: Array<{ id: string; expectedSource: string }> = [];
+  for (const [url, expectedSource] of [[shortUrl, "微信公众号 · 示例公众号"], [longUrl, "微信公众号"]] as const) {
+    const [row] = await sql<{ id: string }[]>`SELECT id FROM articles WHERE url=${url}`;
+    const id = row!.id;
+    await sql`INSERT INTO analyses (article_id, input_revision, origin, relevance, summary_zh, selected)
+      VALUES (${id}, 1, 'rule', 'pass', '中文摘要', false)`;
+    await publishArticle(id);
+    published.push({ id, expectedSource });
+  }
+  const pool = await loadPool({ channel: "all", category: null, tag: "source:wechat-share" });
+  for (const { id, expectedSource } of published) {
+    assert.equal(pool.items.find(item => item.id === id)?.source.name, expectedSource);
+    const result = await loadItemDetail(id);
+    assert.equal(result.kind, "found");
+    assert.equal(result.item.source.name, expectedSource);
+    assert.equal(result.item.source.collectedVia, "我 AI 我家");
+    assert.equal(result.item.author, "公众号作者");
+  }
 });
 
 test("manual WeChat ingest ignores lookalike and non-article URLs, and propagates provider failures", async () => {
@@ -376,4 +400,28 @@ test("manual WeChat ingest ignores lookalike and non-article URLs, and propagate
   assert.equal(detailCalls.length, before + 1);
   const [notSaved] = await sql`SELECT id FROM articles WHERE url=${failureUrl}`;
   assert.equal(notSaved, undefined, "a failed detail lookup does not save a share timestamp or partially ingest the article");
+});
+
+test("a historical WeChat item uses the account from its saved Wxrank response", async () => {
+  const url = `https://mp.weixin.qq.com/s/${WECHAT_TAG}-historical`;
+  const [receipt] = await sql<{ id: string }[]>`
+    INSERT INTO receipts (logical_key, service, purpose, subject, status, request, response)
+    VALUES (${url}, 'wxrank', 'mp_article', ${MANUAL_WECHAT}, 'received', ${sql.json({ url })},
+      ${sql.json({ data: { name: "历史公众号", author: "文章署名" } })})
+    RETURNING id::text`;
+  const { articleId } = await upsertMaterial({
+    sourceId: MANUAL_WECHAT, url, title: "历史文章", author: "文章署名",
+    publishedAt: new Date(Date.now() - 60_000), via: "ingest",
+    raw: { wxrank: { receiptId: Number(receipt!.id) } },
+  });
+  await sql`INSERT INTO analyses (article_id, input_revision, origin, relevance, summary_zh, selected)
+    VALUES (${articleId}, 1, 'rule', 'pass', '中文摘要', false)`;
+  await publishArticle(articleId);
+
+  const pool = await loadPool({ channel: "all", category: null, tag: "source:wechat-share" });
+  assert.equal(pool.items.find(item => item.id === articleId)?.source.name, "微信公众号 · 历史公众号");
+  const result = await loadItemDetail(articleId);
+  assert.equal(result.kind, "found");
+  assert.equal(result.item.source.name, "微信公众号 · 历史公众号");
+  assert.equal(result.item.author, "文章署名");
 });

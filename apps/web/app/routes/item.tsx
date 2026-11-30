@@ -591,6 +591,7 @@ function ItemView({ item }: { item: SiteItemDetail }) {
             </a>
             <span> · {hostOf(item.links.original)}</span>
           </p>
+          {item.source.collectedVia && <p className="mt-1 text-[13px] text-ink-4">收录渠道：{item.source.collectedVia}</p>}
 
           {(item.topics.length > 0 || item.tags.length > 0) && (
             <div className="mt-4 flex flex-wrap gap-1.5 lg:hidden">
