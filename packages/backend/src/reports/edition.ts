@@ -108,8 +108,11 @@ export async function periodReports(start: Date, end: Date): Promise<ReportRow[]
   return sql.begin("isolation level read committed", async (tx) => {
     // Wait for in-flight releases and keep later ones outside this snapshot. The following SELECT
     // gets a fresh READ COMMITTED snapshot; model calls and report writes happen after the lock ends.
+    const lockStartedAt = performance.now();
     await tx`SELECT pg_advisory_xact_lock(hashtext('report_candidates'))`;
-    return tx<ReportRow[]>`
+    const lockWaitMs = Math.round(performance.now() - lockStartedAt);
+    const queryStartedAt = performance.now();
+    const rows = await tx<ReportRow[]>`
       SELECT ${REPORT_FIELDS}
       FROM publications p JOIN sources s ON s.id = p.source_id
       LEFT JOIN facts f ON f.id = p.fact_id AND ${ownFactEvidenceCondition()}
@@ -121,6 +124,12 @@ export async function periodReports(start: Date, end: Date): Promise<ReportRow[]
           OR (p.visible_after > p.timeline_at AND p.visible_after >= ${start} AND p.visible_after < ${end})
         )
         AND p.timeline_at >= ${start}::timestamptz - interval '24 hours'`;
+    console.info("[reports.daily] period candidates", {
+      lockWaitMs,
+      queryMs: Math.round(performance.now() - queryStartedAt),
+      rows: rows.length,
+    });
+    return rows;
   });
 }
 
@@ -338,7 +347,22 @@ export function dailyLogLinks(rows: DailyLogLink[]): DailyLogLink[] {
 }
 
 export async function dailyEdition(date: string, start: Date, end: Date): Promise<{ entries: EditionEntry[]; stats: Record<string, number>; initial: DailyLogLink[]; supplements: DailyLogLink[] }> {
-  const [memory, selected, missed, judged, hot, supplements] = await Promise.all([dailyMemory(date), periodReports(start, end), missedFacts(start, end), judgedReports(start, end), hotReports(start, end), moduleReports(start,end)]);
+  const timed = async <T>(stage: string, load: () => Promise<T>): Promise<T> => {
+    const startedAt = performance.now();
+    try {
+      return await load();
+    } finally {
+      console.info("[reports.daily] candidate stage", { date, stage, elapsedMs: Math.round(performance.now() - startedAt) });
+    }
+  };
+  const [memory, selected, missed, judged, hot, supplements] = await Promise.all([
+    timed("memory", () => dailyMemory(date)),
+    timed("selected", () => periodReports(start, end)),
+    timed("missed", () => missedFacts(start, end)),
+    timed("judged", () => judgedReports(start, end)),
+    timed("hot", () => hotReports(start, end)),
+    timed("supplements", () => moduleReports(start, end)),
+  ]);
   // All paths join before history suppression; one fact keeps all paths and all candidate reports.
   const joined = new Map<string, { key: string; rows: ReportRow[]; selected: boolean; origins: string[] }>();
   const add = (rows: ReportRow[], origin: string) => {
