@@ -10,6 +10,8 @@ import { recordRadarTasks } from "./body.ts";
 import { identityKeyForUrl } from "@aihot/backend/lib/url";
 
 export interface RankingJudgement { rank: number; title: string; level: "A" | "B" | "C"; reason: string; caution: string; related_ranks: number[] }
+const SKIPPED_BOARDS = new Set(["tunbang:weather-cma", "tunbang:nga", "tunbang:51cto"]);
+
 interface Snapshot { id: number; board_id: string; name: string; source: string; period: string | null; items: Entry[]; source_updated: string | null; fetched_at: Date; rule_version: string; rule_prompt: string; attempts: number }
 
 /** Reject partial, reordered or cross-snapshot answers rather than treating missing rows as C. */
@@ -49,6 +51,15 @@ export async function screenRankings() {
     const snapshot = await claim();
     if (!snapshot) break;
     try {
+      // These boards remain available as raw rankings, but their entries are not screened or fetched.
+      if (SKIPPED_BOARDS.has(snapshot.board_id)) {
+        const results = snapshot.items.map(item => ({ rank: item.rank, title: item.title, level: "C" as const,
+          reason: "该榜单已设置跳过文章处理", caution: "未判断相关性，未调用模型或创建正文任务", related_ranks: [] }));
+        const updated = await sql`UPDATE external_ranking_snapshots SET status='complete',results=${sql.json(results as never)},finished_at=now(),error=null
+          WHERE id=${snapshot.id} AND status='processing' AND attempts=${snapshot.attempts} RETURNING id`;
+        if (updated.length) processed++;
+        continue;
+      }
       // Account lists contain publishers, not articles. Complete them without spending a model call
       // or creating body tasks, even if a provider happens to include a URL.
       if (snapshot.board_id === "wxrank:account") {

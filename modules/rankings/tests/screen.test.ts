@@ -80,3 +80,27 @@ test("identical snapshots reuse only matching screening configuration and retain
     process.env.DASHSCOPE_BASE_URL = originalEndpoint;
   }
 });
+
+
+test("excluded boards retain their snapshots without calling a model or creating article tasks", async () => {
+  const boards = ["tunbang:weather-cma", "tunbang:nga", "tunbang:51cto"];
+  const ids: number[] = [];
+  for (const board of boards) {
+    const items = [{ rank: 1, title: `测试 ${board}`, url: `https://example.org/${board.split(":")[1]}`, heat: "", origin: "" }];
+    const [snapshot] = await sql<{ id: number }[]>`INSERT INTO external_ranking_snapshots(board_id,name,source,url,items,fetched_at,rule_version,rule_prompt)
+      VALUES (${board},${board},'豚榜','https://example.org',${sql.json(items)},clock_timestamp(),'v1','测试') RETURNING id`;
+    ids.push(snapshot!.id);
+  }
+  const before = provider.hits();
+  assert.deepEqual(await screenRankings(), { processed: 3 });
+  assert.equal(provider.hits(), before);
+  const snapshots = await sql`SELECT status,results,receipt_id FROM external_ranking_snapshots WHERE id=ANY(${ids}) ORDER BY id`;
+  assert.equal(snapshots.length, 3);
+  for (const s of snapshots) {
+    assert.equal(s.status, "complete");
+    assert.equal(s.receipt_id, null);
+    assert.equal(s.results[0].reason, "该榜单已设置跳过文章处理");
+    assert.match(s.results[0].caution, /未判断相关性/);
+  }
+  assert.equal((await sql`SELECT 1 FROM radar_body_occurrences WHERE snapshot_id=ANY(${ids})`).length, 0);
+});
