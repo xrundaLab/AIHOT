@@ -98,14 +98,12 @@ test("daily radar candidates use in-window completed A snapshots and public arti
   installModules([rankingsServer]);
   try {
     let edition = await dailyEdition('2026-11-24',from,to);
-    assert.equal(edition.entries.length,1);
-    assert.equal(edition.entries[0]!.entry.fromRadar,true);
-    assert.deepEqual(edition.entries[0]!.entry.candidateOrigins,['radar']);
+    assert.equal(edition.entries.length,0,'radar-only articles do not enter a daily edition');
     await sql`UPDATE publications SET selected=true,visible_after=${from} WHERE article_id='daily-radar-a'`;
     edition = await dailyEdition('2026-11-24',from,to);
-    assert.equal(edition.entries.length,1,'selection and radar converge before history suppression');
-    assert.deepEqual(edition.entries[0]!.entry.candidateOrigins,['selected','radar']);
-    assert.equal(edition.entries[0]!.entry.fromRadar,true);
+    assert.equal(edition.entries.length,1,'a radar article still enters when independently selected');
+    assert.deepEqual(edition.entries[0]!.entry.candidateOrigins,['selected']);
+    assert.equal(edition.entries[0]!.entry.fromRadar,false);
     await sql`INSERT INTO reports(kind,key,window_start,window_end,content,generated_at)
       VALUES('daily','2026-11-23',${from},${from},${sql.json({sections:[{label:'news',items:[{itemId:'daily-radar-a'}]}]})},${from})`;
     assert.equal((await dailyEdition('2026-11-24',from,to)).entries.length,0,'previous daily removes the same article after all paths merge');
