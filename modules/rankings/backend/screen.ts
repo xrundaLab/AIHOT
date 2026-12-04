@@ -9,7 +9,7 @@ import type { Entry } from "./tunbang.ts";
 import { recordRadarTasks } from "./body.ts";
 import { identityKeyForUrl } from "@aihot/backend/lib/url";
 
-export interface RankingJudgement { rank: number; title: string; level: "A" | "B" | "C"; reason: string; caution: string; related_ranks: number[] }
+export interface RankingJudgement { rank: number; title: string; level: "A" | "B" | "C"; reason: string; caution: string; related_ranks: number[]; processingMode?: "new_call" | "reused" | "skipped" }
 const SKIPPED_BOARDS = new Set(["tunbang:weather-cma", "tunbang:nga", "tunbang:51cto"]);
 
 interface Snapshot { id: number; board_id: string; name: string; source: string; period: string | null; items: Entry[]; source_updated: string | null; fetched_at: Date; rule_version: string; rule_prompt: string; attempts: number }
@@ -54,7 +54,7 @@ export async function screenRankings() {
       // These boards remain available as raw rankings, but their entries are not screened or fetched.
       if (SKIPPED_BOARDS.has(snapshot.board_id)) {
         const results = snapshot.items.map(item => ({ rank: item.rank, title: item.title, level: "C" as const,
-          reason: "该榜单已设置跳过文章处理", caution: "未判断相关性，未调用模型或创建正文任务", related_ranks: [] }));
+          reason: "该榜单已设置跳过文章处理", caution: "未判断相关性，未调用模型或创建正文任务", related_ranks: [], processingMode: "skipped" as const }));
         const updated = await sql`UPDATE external_ranking_snapshots SET status='complete',results=${sql.json(results as never)},finished_at=now(),error=null
           WHERE id=${snapshot.id} AND status='processing' AND attempts=${snapshot.attempts} RETURNING id`;
         if (updated.length) processed++;
@@ -64,7 +64,7 @@ export async function screenRankings() {
       // or creating body tasks, even if a provider happens to include a URL.
       if (snapshot.board_id === "wxrank:account") {
         const results = snapshot.items.map(item => ({ rank: item.rank, title: item.title, level: "C" as const,
-          reason: "账号榜条目不是文章，跳过文章相关性判定", caution: "", related_ranks: [] }));
+          reason: "账号榜条目不是文章，跳过文章相关性判定", caution: "", related_ranks: [], processingMode: "skipped" as const }));
         const updated = await sql`UPDATE external_ranking_snapshots SET status='complete',results=${sql.json(results as never)},finished_at=now(),error=null
           WHERE id=${snapshot.id} AND status='processing' AND attempts=${snapshot.attempts} RETURNING id`;
         if (updated.length) processed++;
@@ -87,7 +87,8 @@ export async function screenRankings() {
         ORDER BY fetched_at DESC,id DESC LIMIT 1`;
       if (previous) {
         await sql.begin(async tx => {
-          const updated = await tx`UPDATE external_ranking_snapshots SET status='complete',results=${tx.json(previous.results as never)},receipt_id=${previous.receipt_id},screen_signature=${signature},finished_at=now(),error=null WHERE id=${snapshot.id} AND status='processing' AND attempts=${snapshot.attempts} RETURNING id`;
+          const results = previous.results.map(result => ({ ...result, processingMode: "reused" as const }));
+          const updated = await tx`UPDATE external_ranking_snapshots SET status='complete',results=${tx.json(results as never)},receipt_id=${previous.receipt_id},screen_signature=${signature},finished_at=now(),error=null WHERE id=${snapshot.id} AND status='processing' AND attempts=${snapshot.attempts} RETURNING id`;
           if (updated.length) await recordRadarTasks(tx, snapshot, previous.results);
         });
         processed++;
@@ -137,11 +138,11 @@ export async function screenRankings() {
         }
         const results: RankingJudgement[] = snapshot.items.map(item => {
           const match = keyed.find(x=>x.item.rank===item.rank)!;
-          if (match.key && conflicts.has(match.key)) return { rank:item.rank,title:item.title,level:"C",reason:"同一文章链接对应不同标题，已拦截异常条目",caution:"未调用模型，未创建下游任务",related_ranks:[] };
+          if (match.key && conflicts.has(match.key)) return { rank:item.rank,title:item.title,level:"C",reason:"同一文章链接对应不同标题，已拦截异常条目",caution:"未调用模型，未创建下游任务",related_ranks:[],processingMode:"skipped" as const };
           const cached = match.key ? reusable.get(match.key) : undefined;
           const fresh = judged.find(value=>value.rank===item.rank) ?? (match.key ? judged.find(value=>value.rank===keyed.find(x=>x.key===match.key)?.item.rank) : undefined);
           const value = cached ? { level:cached.level,reason:cached.reason,caution:cached.caution } : fresh;
-          return { rank:item.rank,title:item.title,level:value?.level ?? "C",reason:value?.reason ?? "未产生判定",caution:value?.caution ?? "",related_ranks:[] };
+          return { rank:item.rank,title:item.title,level:value?.level ?? "C",reason:value?.reason ?? "未产生判定",caution:value?.caution ?? "",related_ranks:[],processingMode:cached ? "reused" as const : fresh ? "new_call" as const : "skipped" as const };
         });
         const updated = await tx`UPDATE external_ranking_snapshots SET status='complete',results=${tx.json(results as never)},receipt_id=${receiptId},screen_signature=${signature},finished_at=now(),error=null
           WHERE id=${snapshot.id} AND status='processing' AND attempts=${snapshot.attempts} RETURNING id`;

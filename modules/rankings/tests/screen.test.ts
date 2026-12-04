@@ -24,6 +24,7 @@ test("snapshot screening saves valid results and leaves invalid output as failed
   assert.equal(saved!.status, "complete");
   assert.equal(saved!.results[0].level, "A");
   assert.equal(saved!.results[0].title, items[0]!.title);
+  assert.equal(saved!.results[0].processingMode, "new_call");
   assert.ok(saved!.receipt_id);
 
   malformed = true;
@@ -62,7 +63,8 @@ test("identical snapshots reuse only matching screening configuration and retain
   const rows = await sql`SELECT id,status,receipt_id,screen_signature,results FROM external_ranking_snapshots WHERE id IN (${first},${second}) ORDER BY id`;
   assert.equal(rows[1]!.status, 'complete');
   assert.equal(rows[1]!.receipt_id, rows[0]!.receipt_id);
-  assert.deepEqual(rows[1]!.results, rows[0]!.results);
+  assert.equal(rows[0]!.results[0].processingMode, 'new_call');
+  assert.equal(rows[1]!.results[0].processingMode, 'reused');
   assert.equal((await sql`SELECT snapshot_id FROM radar_body_occurrences WHERE snapshot_id IN (${first},${second})`).length, 2);
   await make('v2');
   await screenRankings();

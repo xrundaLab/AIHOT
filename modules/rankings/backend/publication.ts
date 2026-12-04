@@ -6,13 +6,13 @@ import { topBoards } from "./tophub.ts";
 import type { RankingJudgement } from "./screen.ts";
 import type { DailySupplement } from "@aihot/backend/modules";
 
-/** The radar is the saved A set, not every raw board entry or only the latest snapshot. */
+/** Only fresh A-level judgements from this window supplement the normal daily candidates. */
 export async function radarDailyCandidates(start: Date, end: Date): Promise<DailySupplement[]> {
   const rows = await sql<{ article_id: string; observed_at: Date; rank: number }[]>`
     SELECT DISTINCT ON (p.article_id) p.article_id,r.fetched_at AS observed_at,(j.value->>'rank')::int AS rank
     FROM external_ranking_snapshots r
     JOIN LATERAL jsonb_array_elements(coalesce(r.results,'[]'::jsonb)) WITH ORDINALITY j(value,ord)
-      ON true
+      ON j.value->>'processingMode'='new_call'
     LEFT JOIN radar_body_occurrences o ON o.snapshot_id=r.id AND j.value->>'rank'=o.rank::text
     LEFT JOIN radar_body_tasks t ON t.id=o.task_id
     JOIN publications p ON p.article_id=t.article_id OR (

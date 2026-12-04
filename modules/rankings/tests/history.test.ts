@@ -4,7 +4,7 @@ import { sql } from "@aihot/backend/db";
 import { loadRadarHistory, validHistoryDate } from "../backend/history.ts";
 
 after(async () => { await sql.end(); });
-const judgment = (rank: number, title: string, level: "A" | "B" = "A", reason = "当时判断") => ({ rank,title,level,reason,caution:"待核实",related_ranks:[] });
+const judgment = (rank: number, title: string, level: "A" | "B" = "A", reason = "当时判断", processingMode: "new_call" | "reused" = "new_call") => ({ rank,title,level,reason,caution:"待核实",related_ranks:[],processingMode });
 const item = (rank: number, title: string, url: string | null) => ({ rank,title,url,heat:"",origin:"来源",raw:{ secret:"private" } });
 async function snapshot(board: string, source: string, when: string, items: ReturnType<typeof item>[], results: ReturnType<typeof judgment>[], status = "complete") {
   await sql`INSERT INTO external_ranking_snapshots(board_id,name,source,url,items,results,status,fetched_at,rule_version,rule_prompt)
@@ -73,14 +73,15 @@ test("daily radar candidates use in-window completed A snapshots and public arti
   };
   const a = await article('daily-radar-a');
   const b = await article('daily-radar-b');
+  const reused = await article('daily-radar-reused');
   const withdrawn = await article('daily-radar-withdrawn', 'withdrawn');
-  const occurrences = async (at: Date, status: string, rows: Array<{ id: string; task: number; level: 'A'|'B' }>) => {
+  const occurrences = async (at: Date, status: string, rows: Array<{ id: string; task: number; level: 'A'|'B'; processingMode?: 'new_call'|'reused' }>) => {
     const entries = rows.map((r,i) => item(i+1,r.id,`https://example.org/${r.id}`));
     const [s] = await sql`INSERT INTO external_ranking_snapshots(board_id,name,source,url,items,results,status,fetched_at,rule_version,rule_prompt)
-      VALUES('daily-radar-test','daily radar','test','https://example.org',${sql.json(entries)},${sql.json(rows.map((r,i) => judgment(i+1,r.id,r.level)))},${status},${at},'v1','test') RETURNING id`;
+      VALUES('daily-radar-test','daily radar','test','https://example.org',${sql.json(entries)},${sql.json(rows.map((r,i) => judgment(i+1,r.id,r.level,'当时判断',r.processingMode)))},${status},${at},'v1','test') RETURNING id`;
     for (let i=0; i<rows.length; i++) await sql`INSERT INTO radar_body_occurrences(snapshot_id,rank,task_id) VALUES(${s!.id},${i+1},${rows[i]!.task})`;
   };
-  await occurrences(from,'complete',[{id:'daily-radar-a',task:a,level:'A'},{id:'daily-radar-b',task:b,level:'B'}, {id:'daily-radar-withdrawn',task:withdrawn,level:'A'}]);
+  await occurrences(from,'complete',[{id:'daily-radar-a',task:a,level:'A'},{id:'daily-radar-b',task:b,level:'B'}, {id:'daily-radar-reused',task:reused,level:'A',processingMode:'reused'}, {id:'daily-radar-withdrawn',task:withdrawn,level:'A'}]);
   await occurrences(new Date(from.getTime()+1000),'complete',[{id:'daily-radar-a',task:a,level:'A'}]);
   const edge = await article('daily-radar-end');
   await occurrences(to,'complete',[{id:'daily-radar-end',task:edge,level:'A'}]);
@@ -98,12 +99,14 @@ test("daily radar candidates use in-window completed A snapshots and public arti
   installModules([rankingsServer]);
   try {
     let edition = await dailyEdition('2026-11-24',from,to);
-    assert.equal(edition.entries.length,0,'radar-only articles do not enter a daily edition');
+    assert.equal(edition.entries.length,1,'a fresh radar judgement supplements the daily edition');
+    assert.equal(edition.entries[0]!.entry.fromRadar,true);
+    assert.deepEqual(edition.entries[0]!.entry.candidateOrigins,['radar']);
     await sql`UPDATE publications SET selected=true,visible_after=${from} WHERE article_id='daily-radar-a'`;
     edition = await dailyEdition('2026-11-24',from,to);
-    assert.equal(edition.entries.length,1,'a radar article still enters when independently selected');
-    assert.deepEqual(edition.entries[0]!.entry.candidateOrigins,['selected']);
-    assert.equal(edition.entries[0]!.entry.fromRadar,false);
+    assert.equal(edition.entries.length,1,'selection and a fresh radar judgement converge');
+    assert.deepEqual(edition.entries[0]!.entry.candidateOrigins,['selected','radar']);
+    assert.equal(edition.entries[0]!.entry.fromRadar,true);
     await sql`INSERT INTO reports(kind,key,window_start,window_end,content,generated_at)
       VALUES('daily','2026-11-23',${from},${from},${sql.json({sections:[{label:'news',items:[{itemId:'daily-radar-a'}]}]})},${from})`;
     assert.equal((await dailyEdition('2026-11-24',from,to)).entries.length,0,'previous daily removes the same article after all paths merge');
